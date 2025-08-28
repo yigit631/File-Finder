@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Dosya Ağacı + Kelime Counter</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  body{font-family:system-ui, sans-serif; margin:16px; line-height:1.45;}
+  h1{margin:0 0 12px;}
+  .controls{display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;}
+  button,input[type="text"]{padding:6px 10px; font-size:14px;}
+  #tree{font-size:14px; margin-top:8px;}
+  ul{list-style:none; margin:0 0 0 18px; padding:0; border-left:1px solid #ddd;}
+  li{margin:2px 0; padding-left:4px; position:relative;}
+  li::before{content:""; position:absolute; left:-12px; top:11px; width:12px; height:1px; background:#ddd;}
+  .dir > .label{cursor:pointer; user-select:none;}
+  .dir > .label::before{content:"▶"; display:inline-block; width:1em; transition:transform .15s;}
+  .dir.open > .label::before{transform:rotate(90deg);}
+  .icon{margin-right:4px;}
+  mark{background:yellow; padding:0 2px;}
+  #jsonOut{width:100%; height:180px; font-size:12px; white-space:pre; box-sizing:border-box; display:none;}
+  .small{font-size:12px; color:#777; margin-left:4px;}
+  #topWords{margin-top:16px; font-size:15px; font-weight:500;}
+  #topWords span{display:inline-block; background:#eef; padding:3px 6px; margin:2px; border-radius:4px;}
+</style>
+</head>
+<body>
+<h1>Dosya Ağacı + Kelime Counter</h1>
+
+<div class="controls">
+  <input id="folderInput" type="file" webkitdirectory directory multiple />
+  <button id="pickDirBtn">Klasör Seç (API)</button>
+  <input id="searchBox" type="text" placeholder="Ara (dosya/klasör adı)..." />
+  <button id="expandAll">Tümünü Aç</button>
+  <button id="collapseAll">Tümünü Kapat</button>
+  <button id="downloadJson">JSON İndir</button>
+  <button id="showJson">JSON Göster/Gizle</button>
+  <button id="copyTxt">TXT Olarak Kopyala</button>
+</div>
+
+<div id="tree"></div>
+<div id="topWords"></div>
+<textarea id="jsonOut" readonly></textarea>
+
+<script>
+/* ========= GLOBALS ========= */
+let globalTree = null;
+let counter = new Map();
+
+/* ========= SETTINGS ========= */
+const TEXT_EXT = /\.(txt|md|js|ts|jsx|tsx|py|html?|css|json|csv|yml|yaml|rtf|ini|log)$/i;
+const STOP = new Set([
+  // EN + TR basit stopwords
+  "the","and","for","with","you","that","are","this","have","not","from","but","your","all","can","use","was","his","her","its","they","their","them",
+  "bir","ve","ile","için","ama","gibi","ben","sen","o","biz","siz","onlar","çok","daha","olarak","de","da","ki","mi","mu","mı","mü","ya","veya"
+]);
+
+/* ========= WORD COUNTER ========= */
+function countWords(text){
+  text.toLowerCase()
+      .replace(/[\d_]+/g," ")
+      .replace(/[^a-zçğıöşüâîûA-ZÇĞİÖŞÜÂÎÛ\s]/g," ")
+      .split(/\s+/)
+      .filter(w=>w.length>2 && !STOP.has(w))
+      .forEach(w=>{
+        counter.set(w, (counter.get(w)||0)+1);
+      });
+}
+function topN(n=5){
+  return [...counter.entries()].sort((a,b)=>b[1]-a[1]).slice(0,n);
+}
+function renderTop(){
+  const box = document.getElementById("topWords");
+  if(counter.size===0){ box.textContent=""; return; }
+  const list = topN();
+  box.innerHTML = "En Çok Tekrarlanan 5 Kelime: "+
+    list.map(([w,c])=>`<span>${w} (${c})</span>`).join("");
+}
+
+/* ========= FILES → TREE & WORDS ========= */
+async function filesToTree(files){
+  const root = { name:"/", type:"dir", children:{} };
+  counter.clear();
+
+  const readTasks = [];
+  [...files].forEach(file=>{
+    // build tree
+    const parts = file.webkitRelativePath.split("/");
+    let cur = root;
+    parts.forEach((p,i)=>{
+      const isFile = i===parts.length-1;
+      if(!cur.children[p]){
+        cur.children[p] = isFile
+          ? { name:p, type:"file", size:file.size }
+          : { name:p, type:"dir", children:{} };
+      }
+      cur = cur.children[p];
+    });
+
+    // word count (only plain-ish text)
+    if(isTextFile(file)){
+      readTasks.push(file.text().then(countWords).catch(()=>{}));
+    }
+  });
+
+  await Promise.all(readTasks);
+  return normalize(root);
+}
+
+function isTextFile(file){
+  if(file.type.startsWith("text")) return true;
+  return TEXT_EXT.test(file.name);
+}
+
+function normalize(node){
+  if(node.type==="dir"){
+    node.children = Object.values(node.children)
+      .map(normalize)
+      .sort((a,b)=>a.type!==b.type?(a.type==="dir"?-1:1):a.name.localeCompare(b.name));
+  }
+  return node;
+}
+
+/* ========= RENDER TREE ========= */
+function renderTree(node, mount, term=""){
+  mount.innerHTML="";
+  mount.appendChild(createNode(node, term));
+}
+function createNode(node, term){
+  const li = document.createElement("li");
+  li.className = node.type;
+
+  const label = document.createElement("span");
+  label.className = "label";
+  label.innerHTML = `<span class="icon">${node.type==="dir"?"📁":"📄"}</span>` +
+                    highlight(node.name, term) +
+                    (node.type==="file"?` <span class="small">(${fmt(node.size)})</span>`:"");
+  li.appendChild(label);
+
+  if(node.type==="dir"){
+    const ul = document.createElement("ul");
+    node.children.forEach(ch=>ul.appendChild(createNode(ch, term)));
+    li.appendChild(ul);
+    label.addEventListener("click", ()=>li.classList.toggle("open"));
+    li.classList.add("open");
+  }
+  return li;
+}
+function highlight(str,term){
+  if(!term) return str;
+  const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g,"\\$&"),"gi");
+  return str.replace(re, m=>`<mark>${m}</mark>`);
+}
+function fmt(bytes){
+  if(bytes===0) return "0 B";
+  const k=1024, sizes=["B","KB","MB","GB","TB"];
+  const i=Math.floor(Math.log(bytes)/Math.log(k));
+  return (bytes/Math.pow(k,i)).toFixed(1)+" "+sizes[i];
+}
+
+/* ========= SEARCH / TOGGLE ========= */
+function filterTree(root, term){
+  if(!term) return root;
+  if(root.type==="file") return root.name.toLowerCase().includes(term)?root:null;
+  const kids = root.children.map(c=>filterTree(c,term)).filter(Boolean);
+  if(kids.length) return {...root, children:kids};
+  return root.name.toLowerCase().includes(term)?{...root, children:[]} : null;
+}
+function toggleAll(open){
+  document.querySelectorAll("#tree li.dir").forEach(li=>{
+    open?li.classList.add("open"):li.classList.remove("open");
+  });
+}
+
+/* ========= DOWNLOAD / COPY ========= */
+function download(name, text){
+  const blob = new Blob([text], {type:"application/json"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name; a.click();
+  URL.revokeObjectURL(url);
+}
+function treeToTxt(node, prefix=""){
+  let line = `${prefix}${node.type==="dir"?"📁":"📄"} ${node.name}`;
+  if(node.type==="file") line += ` (${fmt(node.size)})`;
+  let out=[line];
+  if(node.type==="dir"){
+    node.children.forEach(ch=>{
+      out = out.concat(treeToTxt(ch, prefix+"    "));
+    });
+  }
+  return out;
+}
+
+/* ========= DIR HANDLE MODE ========= */
+async function dirHandleToTree(handle){
+  const node = { name:handle.name, type:"dir", children:[] };
+  for await (const [,entry] of handle.entries()){
+    if(entry.kind==="directory"){
+      node.children.push(await dirHandleToTree(entry));
+    }else{
+      const file = await entry.getFile();
+      node.children.push({ name:entry.name, type:"file", size:file.size });
+      if(isTextFile(file)){
+        const txt = await file.text().catch(()=>{});
+        if(txt) countWords(txt);
+      }
+    }
+  }
+  node.children.sort((a,b)=>a.type!==b.type?(a.type==="dir"?-1:1):a.name.localeCompare(b.name));
+  return node;
+}
+
+/* ========= MAIN ========= */
+const folderInput = document.getElementById("folderInput");
+const pickDirBtn  = document.getElementById("pickDirBtn");
+const searchBox   = document.getElementById("searchBox");
+const jsonOut     = document.getElementById("jsonOut");
+
+folderInput.addEventListener("change", async e=>{
+  globalTree = await filesToTree(e.target.files);
+  renderTree(globalTree, document.getElementById("tree"));
+  updateOutputs();
+});
+
+pickDirBtn.addEventListener("click", async ()=>{
+  if(!window.showDirectoryPicker){
+    alert("Tarayıcı desteklemiyor.");
+    return;
+  }
+  counter.clear();
+  const handle = await window.showDirectoryPicker();
+  globalTree = await dirHandleToTree(handle);
+  renderTree(globalTree, document.getElementById("tree"));
+  updateOutputs();
+});
+
+searchBox.addEventListener("input", e=>{
+  if(!globalTree) return;
+  const term = e.target.value.trim().toLowerCase();
+  const filtered = filterTree(globalTree, term) || { name:"(Sonuç yok)", type:"dir", children:[] };
+  renderTree(filtered, document.getElementById("tree"), term);
+  if(term) toggleAll(true);
+});
+
+document.getElementById("expandAll").onclick = ()=>toggleAll(true);
+document.getElementById("collapseAll").onclick = ()=>toggleAll(false);
+document.getElementById("downloadJson").onclick = ()=>globalTree && download("tree.json", jsonOut.value);
+document.getElementById("showJson").onclick = ()=>jsonOut.style.display = jsonOut.style.display==="none"?"block":"none";
+document.getElementById("copyTxt").onclick = async ()=>{
+  if(!globalTree) return;
+  const txt = treeToTxt(globalTree).join("\n");
+  try{
+    await navigator.clipboard.writeText(txt);
+    alert("Panoya kopyalandı!");
+  }catch{
+    const ta=document.createElement("textarea"); ta.value=txt; document.body.appendChild(ta);
+    ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
+    alert("Kopyalandı (fallback).");
+  }
+};
+
+function updateOutputs(){
+  jsonOut.value = JSON.stringify(globalTree, null, 2);
+  renderTop();
+}
+</script>
+</body>
+</html>
